@@ -6,6 +6,9 @@
 #
 # Per case the solver picks the cheapest exact method the case's bound allows:
 #   * all usable items fit -> their total value (O(n))
+#   * Lagrangian core reduction (fix items in/out by reduced cost, then
+#     solve the usually tiny core) with a SWAR packed capacity DP when
+#     the reduced capacity is <= 2000, else the dispatch below on the core
 #   * capacity DP  (n*W cells)   when n*W <= 2_000_000
 #   * value DP     (n*TV cells)  when n*TV <= 2_000_000
 #   * Pareto frontier of non-dominated (weight, value) pairs, with an abort
@@ -136,7 +139,123 @@ def _reduce_same_weight(ws, vs, w):
     return out_w, out_v, tv
 
 
+def _core_reduce(ws, vs, w):
+    # Lagrangian core reduction fused with the greedy lower bound: one
+    # ratio sort and one walk finds the break item b, the greedy value
+    # and the best single item. lb = max(greedy, best single). Then
+    # reduced costs R_i = v_i*wb - vb*w_i (exact integers) and the
+    # scaled gap = UB - LB. R_i > gap fixes item i in, R_i < -gap fixes
+    # it out; the rest form the core. The bound holds for any lambda
+    # >= 0, so float rounding in the ratio sort only changes core size,
+    # never correctness.
+    n = len(ws)
+    order = sorted(range(n),
+                   key=lambda i: vs[i] / ws[i] if ws[i] else float('inf'),
+                   reverse=True)
+    cap = w
+    val = 0
+    best_single = 0
+    b = None
+    for i in order:
+        wi = ws[i]
+        vi = vs[i]
+        if wi <= w and vi > best_single:
+            best_single = vi
+        if wi <= cap:
+            cap -= wi
+            val += vi
+        elif b is None:
+            b = i
+    if b is None:
+        return [], [], sum(vs), sum(ws), 0
+    lb = val if val >= best_single else best_single
+    vb = vs[b]
+    wb = ws[b]
+    ubs = vb * w
+    rs = []
+    for wi, vi in zip(ws, vs):
+        r = vi * wb - vb * wi
+        rs.append(r)
+        if r > 0:
+            ubs += r
+    gaps = ubs - lb * wb
+    fixed_in_v = 0
+    fixed_in_w = 0
+    core_w = []
+    core_v = []
+    for i, (wi, vi) in enumerate(zip(ws, vs)):
+        r = rs[i]
+        if r > gaps:
+            fixed_in_v += vi
+            fixed_in_w += wi
+        elif r < -gaps:
+            pass
+        else:
+            core_w.append(wi)
+            core_v.append(vi)
+    return core_w, core_v, fixed_in_v, fixed_in_w, gaps
+
+
+def _swar_scan(ws, vs, w):
+    # Exact capacity DP packed into one big int: lane c holds the best
+    # value with capacity c. Lane width L leaves a guard bit per lane so
+    # a lane-wise max is a few whole-int ops. The vi broadcast is masked
+    # below lane wi, so capacities too small for the item stay untouched.
+    tv = sum(vs)
+    mv = max(vs) if vs else 0
+    L = (tv + mv).bit_length() + 1
+    lanes = w + 1
+    total_bits = lanes * L
+    lane_all = (1 << L) - 1
+    bcast = ((1 << total_bits) - 1) // lane_all
+    H = bcast << (L - 1)
+    top_mask = (1 << total_bits) - 1
+    # Spread each guard bit down to fill its lane exactly: shift the
+    # guards to the lane starts, then multiply by lane_all (2**L - 1)
+    # so each set guard fills exactly its own L bits. Guards are spaced
+    # L apart, so the products never overlap into the next lane. A
+    # doubling-shift spread can overshoot L - 1 and leak a guard into
+    # the lane below, mixing bits from dp and s2 inside one lane.
+    dp = 0
+    for wi, vi in zip(ws, vs):
+        low = (1 << (wi * L)) - 1
+        s2 = (dp << (wi * L)) & top_mask
+        s2 = (s2 + ((vi * bcast) & ~low)) & top_mask
+        t = (dp | H) - s2
+        g = t & H
+        m = ((g >> (L - 1)) * lane_all) & top_mask
+        dp = (dp & m) | (s2 & ~m)
+    # Lanes are non-decreasing (lane c is the best value with weight <= c),
+    # so the top lane (capacity w) already holds the maximum; no scan.
+    return (dp >> (w * L)) & lane_all
+
+
 def _solve_case(ws, vs, w, total_weight, total_value):
+    n = len(ws)
+    if n == 0:
+        return 0
+    if total_weight <= w:
+        return total_value
+    if n > 500:
+        ws, vs, total_value = _reduce_same_weight(ws, vs, w)
+        n = len(ws)
+    # Lagrangian core reduction, then SWAR on the core when the packed
+    # table is small; otherwise the existing exact dispatch on the core.
+    cw, cv, fiv, fiw, _gaps = _core_reduce(ws, vs, w)
+    if not cw:
+        return fiv
+    rw = w - fiw
+    if rw <= 2000:
+        tv = sum(cv)
+        mv = max(cv)
+        lanes = rw + 1
+        L = (tv + mv).bit_length() + 1
+        if lanes * L <= 4_000_000:
+            return fiv + _swar_scan(cw, cv, rw)
+    return fiv + _solve_case_base(cw, cv, rw, sum(cw), sum(cv))
+
+
+def _solve_case_base(ws, vs, w, total_weight, total_value):
     n = len(ws)
     if n == 0:
         return 0
